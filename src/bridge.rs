@@ -2257,7 +2257,7 @@ impl Bridge {
     pub fn on_emacs(&mut self, m: Value) {
         let t = m["t"].as_str().unwrap_or("");
         match t {
-            "hello" => self.emit(json!({"t":"hello","bridge":"syncworthy_bridge","version":0,
+            "hello" => self.emit(json!({"t":"hello","bridge":"syncworthy_bridge","service":"Syncworthy","version":0,
                 "capabilities":["cursors","chat","files","binary","upload"]})),
             "open" => self.open(&m),
             "attach" => {
