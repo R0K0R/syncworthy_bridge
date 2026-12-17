@@ -8,6 +8,7 @@
 mod bridge;
 mod http;
 mod ot;
+mod sha1;
 mod ws;
 
 use std::time::Duration;

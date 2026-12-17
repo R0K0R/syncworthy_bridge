@@ -7,12 +7,13 @@
 //! The y-sync / Y.Text <-> TextOperation / two-party-sync code is derived from
 //! TeXlyre_bridge/src/bridge.rs (GPL-3.0-or-later, same author).
 
-use crate::http::{self, Api, Err, Fetch, OpKind, Rest};
+use crate::http::{self, Api, Err, Fetch, Job, JobKind, JobOut, OpKind, Rest};
+use crate::sha1;
 use crate::ot::{self, C, Op};
 use crate::ws::{Frame, NetEv};
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -113,11 +114,99 @@ struct FileInfo {
     last_change: Instant,
     inflight: bool,
     announced: bool,
+    /// sha1 of the content Emacs and the bridge last agreed on.
+    base: Option<String>,
+    /// Recent synced texts (sha1, text), newest last, to merge a stale base.
+    ring: VecDeque<(String, String)>,
+    /// The service's version, not written into the mirror (held or conflicting).
+    held: Option<Vec<u8>>,
+    held_sha: Option<String>,
+}
+
+/// How many recent synced texts are kept per path.
+const RING: usize = 8;
+
+fn is_text(b: &[u8]) -> Option<&str> {
+    std::str::from_utf8(b)
+        .ok()
+        .filter(|t| !t.contains('\0') && t.len() <= 1 << 20)
+}
+
+/// Result of writing the service's content into the mirror.
+enum Rw {
+    Wrote(String),
+    /// Not written: the local file changed since the base (or is a symlink).
+    Held,
+}
+
+/// A `file change` of a text file in flight: applied through the Yjs room.
+struct Change {
+    text: String,
+    base: Option<String>,
+    started: Instant,
+    confirming: bool,
+    merged: bool,
+    merged_text: String,
+}
+
+fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let (mut acc, mut bits, mut pad) = (0u32, 0, 0);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                pad += 1;
+                continue;
+            }
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err("bad base64".into()),
+        };
+        if pad > 0 {
+            return Err("bad base64 padding".into());
+        }
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    if bits >= 6 {
+        return Err("truncated base64".into());
+    }
+    Ok(out)
 }
 
 impl FileInfo {
+    /// Record `bytes` as the agreed content.
+    fn set_base(&mut self, bytes: &[u8]) -> String {
+        let sha = sha1::hex(bytes);
+        self.base = Some(sha.clone());
+        match is_text(bytes) {
+            Some(t) => {
+                self.ring.retain(|(h, _)| *h != sha);
+                self.ring.push_back((sha.clone(), t.to_string()));
+                while self.ring.len() > RING {
+                    self.ring.pop_front();
+                }
+            }
+            None => self.ring.clear(),
+        }
+        sha
+    }
+
     fn new(announced: bool) -> Self {
         FileInfo {
+            base: None,
+            ring: VecDeque::new(),
+            held: None,
+            held_sha: None,
             etag: None,
             next_check: Instant::now(),
             hold_until: None,
@@ -184,6 +273,9 @@ pub struct Bridge {
     peers: HashMap<String, Peer>,
     last_status: String,
     fakes: HashMap<String, Rc<RefCell<Fake>>>,
+    changes: HashMap<String, Change>,
+    /// --test: binary files of the fake service.
+    fake_bin: HashMap<String, Vec<u8>>,
     pub quit: bool,
 }
 
@@ -409,6 +501,8 @@ impl Bridge {
             peers: HashMap::new(),
             last_status: String::new(),
             fakes: HashMap::new(),
+            changes: HashMap::new(),
+            fake_bin: HashMap::new(),
             quit: false,
         }
     }
@@ -432,6 +526,102 @@ impl Bridge {
         self.stage == Stage::Ready
     }
 
+    // ------------------------------------------------------------ mirror safety
+
+    /// Is the mirror file of `path` changed since the base (or a symlink)?
+    fn local_differs(&self, path: &str) -> bool {
+        let full = self.root.join(path);
+        let Ok(md) = std::fs::symlink_metadata(&full) else {
+            return false;
+        };
+        if md.file_type().is_symlink() {
+            return true;
+        }
+        match (
+            self.files.get(path).and_then(|f| f.base.as_ref()),
+            std::fs::read(&full),
+        ) {
+            (Some(b), Ok(d)) => sha1::hex(&d) != *b,
+            _ => false,
+        }
+    }
+
+    /// Write the service's content into the mirror unless that would clobber a
+    /// local edit not yet sent (`force` skips the check: Emacs just sent its content).
+    fn remote_write(&mut self, path: &str, bytes: &[u8], force: bool) -> Option<Rw> {
+        let full = self.root.join(path);
+        let sha = sha1::hex(bytes);
+        let mut need_write = true;
+        if let Ok(md) = std::fs::symlink_metadata(&full) {
+            if md.file_type().is_symlink() {
+                if !force {
+                    return Some(Rw::Held);
+                }
+            } else if let Ok(cur) = std::fs::read(&full) {
+                let cs = sha1::hex(&cur);
+                if cs == sha {
+                    need_write = false; // the mirror already has it
+                } else if !force {
+                    let base = self.files.get(path).and_then(|f| f.base.as_ref());
+                    let differs = match base {
+                        Some(b) => cs != *b,
+                        None => self.stage == Stage::Ready && !cur.is_empty(),
+                    };
+                    if differs {
+                        return Some(Rw::Held);
+                    }
+                }
+            }
+        }
+        if need_write {
+            if let Err(e) = write_atomic(&full, bytes) {
+                eprintln!("cannot write {}: {e}", full.display());
+                self.error("write_failed", &e.to_string(), Some(path), false);
+                return None;
+            }
+        }
+        if let Some(f) = self.files.get_mut(path) {
+            f.set_base(bytes);
+            f.held = None;
+            f.held_sha = None;
+        }
+        Some(Rw::Wrote(sha))
+    }
+
+    fn event_with(&self, op: &str, path: &str, rw: Option<Rw>) {
+        let mut m = json!({"t":"file_event","op":op,"path":path});
+        match rw {
+            Some(Rw::Wrote(s)) => m["sha1"] = json!(s),
+            // never claim a hold while Emacs's own change of the path is being processed
+            Some(Rw::Held) if self.changes.contains_key(path) => return,
+            Some(Rw::Held) => m["held"] = json!(true),
+            None => {}
+        }
+        self.emit(m);
+    }
+
+    /// Held remote versions go into the mirror once Emacs moved its copy away
+    /// (or reverted it to the base).
+    fn release_held(&mut self) {
+        let paths: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(_, f)| f.held.is_some())
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in paths {
+            let missing = std::fs::symlink_metadata(self.root.join(&p)).is_err();
+            if !missing && self.local_differs(&p) {
+                continue;
+            }
+            let bytes = self.files.get_mut(&p).and_then(|f| f.held.take());
+            if let Some(b) = bytes {
+                let rw = self.remote_write(&p, &b, true);
+                self.event_with(if missing { "create" } else { "change" }, &p, rw);
+            }
+        }
+    }
+
     fn mid(&self) -> &str {
         self.self_id.as_deref().unwrap_or(&self.uid)
     }
@@ -453,7 +643,16 @@ impl Bridge {
             let mut fs = vec![];
             walk(&self.root, &self.root, &mut fs);
             for f in fs {
-                self.files.insert(f, FileInfo::new(true));
+                let mut fi = FileInfo::new(true);
+                if let Ok(b) = std::fs::read(self.root.join(&f)) {
+                    fi.set_base(&b);
+                    if is_text(&b).is_some() {
+                        self.files.insert(f.clone(), fi);
+                        self.fake_for(&f);
+                        continue;
+                    }
+                }
+                self.files.insert(f, fi);
             }
             self.stage = Stage::Ready;
             self.send_ready();
@@ -655,6 +854,7 @@ impl Bridge {
             Rest::Tree(started, res) => self.on_tree(started, res),
             Rest::Fetched(path, res) => self.on_fetched(&path, res),
             Rest::Op(op, res) => self.on_op_result(op, res),
+            Rest::Job(job, res) => self.on_job_result(job, res),
             Rest::Role(Ok(role)) => self.read_only = role.as_deref() == Some("view"),
             Rest::Role(Err(Err::Auth(m))) => self.auth_failed(&m),
             Rest::Role(Err(_)) => {}
@@ -737,11 +937,19 @@ impl Bridge {
             );
         }
         self.drop_room(p);
+        self.changes.remove(p);
+        let held = self.ready() && self.local_differs(p);
         let announced = self.files.remove(p).map(|f| f.announced).unwrap_or(false);
-        let _ = std::fs::remove_file(self.root.join(p));
+        if !held {
+            let _ = std::fs::remove_file(self.root.join(p));
+        }
         self.init_pending.remove(p);
         if announced && self.ready() {
-            self.emit(json!({"t":"file_event","op":"delete","path":p}));
+            let mut m = json!({"t":"file_event","op":"delete","path":p});
+            if held {
+                m["held"] = json!(true);
+            }
+            self.emit(m);
         }
     }
 
@@ -796,18 +1004,33 @@ impl Bridge {
                 let first = !f.announced;
                 f.etag = etag;
                 f.announced = true;
-                let dest = self.root.join(path);
-                let same = std::fs::read(&dest).map(|c| c == bytes).unwrap_or(false);
-                if !same {
-                    if let Err(e) = write_atomic(&dest, &bytes) {
-                        eprintln!("cannot write {}: {e}", dest.display());
-                    }
-                    f.last_change = now;
-                }
                 f.next_check = now + interval(f);
+                let base_before = f.base.clone();
                 self.init_pending.remove(path);
-                if ready && (first || !same) {
-                    self.emit(json!({"t":"file_event","op": if first {"create"} else {"change"},"path":path}));
+                let sha = sha1::hex(&bytes);
+                let rw = self.remote_write(path, &bytes, false);
+                let Some(f) = self.files.get_mut(path) else {
+                    return;
+                };
+                match rw {
+                    Some(Rw::Wrote(_)) => {
+                        if base_before.as_deref() != Some(&sha) {
+                            f.last_change = now;
+                            if ready {
+                                self.event_with(if first { "create" } else { "change" }, path, rw);
+                            }
+                        }
+                    }
+                    Some(Rw::Held) => {
+                        f.last_change = now;
+                        let new = f.held_sha.as_deref() != Some(&sha);
+                        f.held = Some(bytes);
+                        f.held_sha = Some(sha);
+                        if ready && new {
+                            self.event_with(if first { "create" } else { "change" }, path, rw);
+                        }
+                    }
+                    None => {}
                 }
             }
         }
@@ -834,19 +1057,40 @@ impl Bridge {
             );
         };
         let is_dir = |s: &Self, p: &str| s.files.keys().any(|k| k.starts_with(&format!("{p}/")));
+        let base = m["base"].as_str().map(String::from);
         let kind = match op {
-            "create" => {
-                if self.files.contains_key(&path) || is_dir(self, &path) {
-                    return self.error(
-                        "exists",
-                        "a file with that name already exists",
-                        Some(&path),
-                        false,
-                    );
+            "create" | "change" => {
+                let bytes = match (m["text"].as_str(), m["b64"].as_str()) {
+                    (Some(t), None) if !m["b64"].is_string() => Ok(Err(t.to_string())),
+                    (None, Some(b)) => b64_decode(b).map(Ok),
+                    (None, None) if op == "create" && m["text"].is_null() => Ok(Err(String::new())),
+                    _ => Err("exactly one of text and b64 is required".to_string()),
+                };
+                let content = match bytes {
+                    Ok(Ok(b)) => Err(b),
+                    Ok(Err(t)) => Ok(t),
+                    Err(e) => return self.error("file_failed", &e, Some(&path), false),
+                };
+                if is_dir(self, &path) {
+                    return self.error("file_failed", "a folder is in the way", Some(&path), false);
                 }
-                OpKind::Create {
-                    path: path.clone(),
-                    text: m["text"].as_str().unwrap_or("").to_string(),
+                let exists = self.files.contains_key(&path);
+                match content {
+                    Ok(text) if exists => return self.change_text(&path, text, base),
+                    Ok(text) => OpKind::Create {
+                        path: path.clone(),
+                        text,
+                    },
+                    Err(bytes) => {
+                        return self.run_job(Job {
+                            kind: JobKind::Upload {
+                                path: path.clone(),
+                                bytes,
+                            },
+                            base,
+                            existing: exists,
+                        });
+                    }
                 }
             }
             "rename" => {
@@ -874,9 +1118,26 @@ impl Bridge {
                     to,
                 }
             }
+            "restore" => {
+                if !self.files.contains_key(&path) {
+                    return self.error("no_such_file", "no such file", Some(&path), false);
+                }
+                return self.run_job(Job {
+                    kind: JobKind::Restore { path },
+                    base: None,
+                    existing: true,
+                });
+            }
             "delete" => {
                 if !self.files.contains_key(&path) && !is_dir(self, &path) {
                     return self.error("no_such_file", "no such file", Some(&path), false);
+                }
+                if let (Some(_), true) = (&base, self.files.contains_key(&path)) {
+                    return self.run_job(Job {
+                        kind: JobKind::Delete { path },
+                        base,
+                        existing: true,
+                    });
                 }
                 OpKind::Delete { path: path.clone() }
             }
@@ -907,12 +1168,18 @@ impl Bridge {
         }
         match op {
             OpKind::Create { path, text } => {
-                let _ = write_atomic(&self.root.join(&path), text.as_bytes());
+                if std::fs::symlink_metadata(self.root.join(&path)).is_err() {
+                    let _ = write_atomic(&self.root.join(&path), text.as_bytes());
+                }
                 let mut f = FileInfo::new(true);
                 f.next_check = now + Duration::from_millis(1500);
+                let sha = f.set_base(text.as_bytes());
                 self.files.insert(path.clone(), f);
+                if self.test {
+                    self.fake_set(&path, text.as_bytes());
+                }
                 self.touched.insert(path.clone(), now);
-                self.emit(json!({"t":"file_event","op":"create","path":path}));
+                self.emit(json!({"t":"file_event","op":"create","path":path,"sha1":sha}));
             }
             OpKind::Rename { from, to } => {
                 let prefix = format!("{from}/");
@@ -952,28 +1219,331 @@ impl Bridge {
                     }
                 }
             }
-            OpKind::Delete { path } => {
-                let prefix = format!("{path}/");
-                let gone: Vec<String> = self
-                    .files
-                    .keys()
-                    .filter(|k| **k == path || k.starts_with(&prefix))
-                    .cloned()
-                    .collect();
-                for p in gone {
-                    self.drop_room(&p);
-                    self.files.remove(&p);
-                    self.touched.insert(p.clone(), now);
-                    self.emit(json!({"t":"file_event","op":"delete","path":p}));
-                }
-                let t = self.root.join(&path);
-                let _ = if t.is_dir() {
-                    std::fs::remove_dir_all(t)
-                } else {
-                    std::fs::remove_file(t)
-                };
+            OpKind::Delete { path } => self.finish_delete(&path),
+        }
+    }
+
+    /// The service deleted `path` (a file or a directory) at our request.
+    fn finish_delete(&mut self, path: &str) {
+        let now = Instant::now();
+        let prefix = format!("{path}/");
+        let gone: Vec<String> = self
+            .files
+            .keys()
+            .filter(|k| **k == path || k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for p in gone {
+            self.drop_room(&p);
+            self.changes.remove(&p);
+            self.files.remove(&p);
+            self.fakes.remove(&p);
+            self.touched.insert(p.clone(), now);
+            self.emit(json!({"t":"file_event","op":"delete","path":p}));
+        }
+        let t = self.root.join(path);
+        let _ = if t.is_dir() {
+            std::fs::remove_dir_all(t)
+        } else {
+            std::fs::remove_file(t)
+        };
+    }
+
+    // ------------------------------------------------------------ jobs: upload, base-checked delete
+
+    fn run_job(&mut self, job: Job) {
+        match &self.api {
+            Some(api) if !self.test => http::spawn_job(api, &self.ev_tx, job),
+            _ => {
+                let r = self.fake_job(&job);
+                let _ = self.ev_tx.send(crate::ws::Ev::Rest(Rest::Job(job, r)));
             }
         }
+    }
+
+    /// --test: the fake service's current bytes of `path`.
+    fn fake_svc(&self, path: &str) -> Option<Vec<u8>> {
+        match self.fakes.get(path) {
+            Some(f) => Some(f.borrow().string().into_bytes()),
+            None => self.fake_bin.get(path).cloned(),
+        }
+    }
+
+    /// --test: replace the fake service's content of `path`.
+    fn fake_set(&mut self, path: &str, bytes: &[u8]) {
+        self.fakes.remove(path);
+        self.fake_bin.remove(path);
+        match is_text(bytes) {
+            Some(t) => {
+                let doc = new_doc();
+                let text = doc.get_or_insert_text("content");
+                text.insert(&mut doc.transact_mut(), 0, t);
+                self.fakes
+                    .insert(path.to_string(), Rc::new(RefCell::new(Fake { doc, text })));
+            }
+            None => {
+                self.fake_bin.insert(path.to_string(), bytes.to_vec());
+            }
+        }
+    }
+
+    /// --test: the base check and the operation against the fake service.
+    fn fake_job(&mut self, j: &Job) -> Result<JobOut, String> {
+        let path = match &j.kind {
+            JobKind::Upload { path, .. } | JobKind::Delete { path } | JobKind::Restore { path } => {
+                path.clone()
+            }
+        };
+        if let JobKind::Restore { .. } = j.kind {
+            return self
+                .fake_svc(&path)
+                .or_else(|| std::fs::read(self.root.join(&path)).ok())
+                .map(JobOut::Content)
+                .ok_or_else(|| "no such file on the service".to_string());
+        }
+        if let (Some(base), true) = (&j.base, j.existing) {
+            if let Some(cur) = self.fake_svc(&path) {
+                if sha1::hex(&cur) != *base {
+                    return Ok(JobOut::Conflict(Some(cur)));
+                }
+            }
+        }
+        match &j.kind {
+            JobKind::Upload { bytes, .. } => self.fake_set(&path, bytes),
+            JobKind::Delete { .. } => {
+                self.fakes.remove(&path);
+                self.fake_bin.remove(&path);
+            }
+            JobKind::Restore { .. } => {}
+        }
+        Ok(JobOut::Done)
+    }
+
+    fn on_job_result(&mut self, job: Job, res: Result<JobOut, String>) {
+        let now = Instant::now();
+        let path = match &job.kind {
+            JobKind::Upload { path, .. } | JobKind::Delete { path } | JobKind::Restore { path } => {
+                path.clone()
+            }
+        };
+        let out = match res {
+            Ok(o) => o,
+            Err(e) => return self.error("file_failed", &e, Some(&path), false),
+        };
+        match (out, job.kind) {
+            (JobOut::Done, JobKind::Upload { path, bytes }) => {
+                let new = !self.files.contains_key(&path);
+                let f = self
+                    .files
+                    .entry(path.clone())
+                    .or_insert_with(|| FileInfo::new(true));
+                f.announced = true;
+                // Emacs already wrote the file; the service has it now: record, do not echo
+                let sha = f.set_base(&bytes);
+                f.held = None;
+                f.held_sha = None;
+                f.etag = None;
+                f.next_check = now + Duration::from_millis(500);
+                self.touched.insert(path.clone(), now);
+                self.init_pending.remove(&path);
+                self.emit(json!({"t":"file_event","op": if new {"create"} else {"change"},
+                    "path":path,"sha1":sha}));
+            }
+            (JobOut::Done, JobKind::Delete { path }) | (JobOut::AlreadyGone, JobKind::Delete { path }) => {
+                self.finish_delete(&path)
+            }
+            (JobOut::Content(b), JobKind::Restore { path }) => {
+                let rw = self.remote_write(&path, &b, true);
+                self.event_with("create", &path, rw);
+            }
+            (JobOut::AlreadyGone, _) | (JobOut::Content(_), _) | (JobOut::Done, JobKind::Restore { .. }) => {}
+            (JobOut::Conflict(remote), JobKind::Upload { path, .. }) => {
+                self.error(
+                    "conflict",
+                    "changed on the service since your base; kept (move your copy aside to get it)",
+                    Some(&path),
+                    false,
+                );
+                if let (Some(b), Some(f)) = (remote, self.files.get_mut(&path)) {
+                    f.held_sha = Some(sha1::hex(&b));
+                    f.held = Some(b);
+                }
+            }
+            (JobOut::Conflict(_), JobKind::Restore { .. }) => {}
+            (JobOut::Conflict(remote), JobKind::Delete { path }) => {
+                self.error(
+                    "conflict",
+                    "changed on the service since your base; kept",
+                    Some(&path),
+                    false,
+                );
+                if let Some(b) = remote {
+                    let rw = self.remote_write(&path, &b, true);
+                    self.event_with("create", &path, rw);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ text change through the Yjs room
+
+    /// `file change` of a text file that is not attached: the diff goes onto the
+    /// shared Y.Text as an edit, rebased onto the room's current text when a `base` says
+    /// Emacs started from an older version.
+    fn change_text(&mut self, path: &str, text: String, base: Option<String>) {
+        if self.rooms.get(path).map(|r| r.attached).unwrap_or(false) {
+            return self.error(
+                "file_failed",
+                "file is attached; edit it through the buffer",
+                Some(path),
+                false,
+            );
+        }
+        if self.changes.contains_key(path) {
+            return self.error("file_failed", "a change of this file is in flight", Some(path), false);
+        }
+        self.changes.insert(
+            path.to_string(),
+            Change {
+                text,
+                base,
+                started: Instant::now(),
+                confirming: false,
+                merged: false,
+                merged_text: String::new(),
+            },
+        );
+        self.start_room(path);
+        self.change_progress(path);
+    }
+
+    fn change_progress(&mut self, path: &str) {
+        let Some(ch) = self.changes.get(path) else {
+            return;
+        };
+        let synced = self.rooms.get(path).map(|r| r.synced).unwrap_or(false);
+        if !synced {
+            return;
+        }
+        if ch.confirming {
+            self.finish_change(path)
+        } else {
+            self.run_change(path)
+        }
+    }
+
+    fn abort_change(&mut self, path: &str, code: &str, msg: &str, keep: Option<Vec<u8>>) {
+        self.changes.remove(path);
+        if !self.rooms.get(path).map(|r| r.attached).unwrap_or(true) {
+            self.drop_room(path);
+        }
+        if let (Some(b), Some(f)) = (keep, self.files.get_mut(path)) {
+            f.held_sha = Some(sha1::hex(&b));
+            f.held = Some(b);
+        }
+        self.error(code, msg, Some(path), false);
+    }
+
+    fn run_change(&mut self, path: &str) {
+        let (text, base) = {
+            let ch = &self.changes[path];
+            (ch.text.clone(), ch.base.clone())
+        };
+        let cur: Vec<char> = self.rooms[path].old.clone();
+        let new: Vec<char> = text.chars().collect();
+        let cur_s: String = cur.iter().collect();
+        let (op, merged) = match &base {
+            None => (ot::diff(&cur, &new), false),
+            Some(b) => {
+                let bt: Option<Vec<char>> = if sha1::hex(cur_s.as_bytes()) == *b {
+                    Some(cur.clone())
+                } else {
+                    self.files
+                        .get(path)
+                        .and_then(|f| f.ring.iter().find(|(h, _)| h == b))
+                        .map(|(_, t)| t.chars().collect())
+                };
+                match bt {
+                    None => {
+                        return self.abort_change(
+                            path,
+                            "conflict",
+                            "unknown base; the service's version is kept (move your copy aside to get it)",
+                            Some(cur_s.into_bytes()),
+                        );
+                    }
+                    Some(bt) if bt == cur => (ot::diff(&cur, &new), false),
+                    Some(bt) => {
+                        let remote = ot::diff(&bt, &cur);
+                        let local = ot::diff(&bt, &new);
+                        match ot::transform(&remote, &local) {
+                            Ok((_, l2)) => (l2, true),
+                            Err(e) => return self.abort_change(path, "file_failed", &e, None),
+                        }
+                    }
+                }
+            }
+        };
+        let merged_text: Vec<char> = match ot::apply(&cur, &op) {
+            Ok(t) => t,
+            Err(e) => return self.abort_change(path, "file_failed", &e, None),
+        };
+        {
+            let ch = self.changes.get_mut(path).unwrap();
+            ch.merged = merged;
+            ch.merged_text = merged_text.iter().collect();
+            ch.confirming = true;
+        }
+        if ot::is_noop(&op) {
+            return self.finish_change(path);
+        }
+        let r = self.rooms.get_mut(path).unwrap();
+        let before = r.doc.transact().state_vector();
+        apply_to_text(&r.doc, &r.text, &r.old, &op, EMACS);
+        r.old = merged_text;
+        let sv = r.doc.transact().state_vector();
+        let u = r.doc.transact().encode_diff_v1(&before);
+        self.send(path, Message::Sync(SyncMessage::Update(u)));
+        // frames are handled in order: the answer to this proves the update was taken
+        self.send(path, Message::Sync(SyncMessage::SyncStep1(sv)));
+    }
+
+    fn finish_change(&mut self, path: &str) {
+        let Some(ch) = self.changes.remove(path) else {
+            return;
+        };
+        let now = Instant::now();
+        let sha = if ch.merged && ch.merged_text != ch.text {
+            // remote edits were folded in: the mirror gets the merge
+            match self.remote_write(path, ch.merged_text.as_bytes(), true) {
+                Some(Rw::Wrote(h)) => h,
+                _ => sha1::hex(ch.merged_text.as_bytes()),
+            }
+        } else {
+            match self.files.get_mut(path) {
+                Some(f) => {
+                    f.held = None;
+                    f.held_sha = None;
+                    f.set_base(ch.merged_text.as_bytes())
+                }
+                None => sha1::hex(ch.merged_text.as_bytes()),
+            }
+        };
+        if let Some(f) = self.files.get_mut(path) {
+            // the server saves a moment after the edit: do not mirror its older copy over ours
+            f.hold_until = Some(now + Duration::from_millis(1500));
+            f.next_check = now + Duration::from_millis(1800);
+            f.etag = None;
+            f.last_change = now;
+        }
+        if !self.rooms.get(path).map(|r| r.attached).unwrap_or(true) {
+            self.drop_room(path);
+        }
+        let mut m = json!({"t":"file_event","op":"change","path":path,"sha1":sha});
+        if ch.base.is_some() {
+            m["merged"] = json!(ch.merged);
+        }
+        self.emit(m);
     }
 
     // ------------------------------------------------------------ rooms
@@ -1142,6 +1712,7 @@ impl Bridge {
                 self.process_text(path);
                 self.update_status();
                 self.flush_attaches();
+                self.change_progress(path);
             }
             Message::Sync(SyncMessage::Update(u)) => {
                 self.apply_update(path, &u);
@@ -1309,6 +1880,9 @@ impl Bridge {
             let text: String = r.old.iter().collect();
             let _ = write_atomic(&self.root.join(path), text.as_bytes());
             if let Some(f) = self.files.get_mut(path) {
+                f.set_base(text.as_bytes());
+                f.held = None;
+                f.held_sha = None;
                 // the server saves a moment after the last edit: do not mirror its older copy over ours
                 f.hold_until = Some(Instant::now() + Duration::from_millis(1500));
                 f.next_check = Instant::now() + Duration::from_millis(1800);
@@ -1646,6 +2220,16 @@ impl Bridge {
         }
         let cutoff = Instant::now() - Duration::from_secs(30);
         self.touched.retain(|_, t| *t >= cutoff);
+        self.release_held();
+        let stale: Vec<String> = self
+            .changes
+            .iter()
+            .filter(|(_, c)| c.started.elapsed() > Duration::from_secs(15))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in stale {
+            self.abort_change(&p, "file_failed", "the service did not take the change in time", None);
+        }
         let mut acks = vec![];
         for r in self.rooms.values_mut() {
             if r.attached
@@ -1673,7 +2257,7 @@ impl Bridge {
         let t = m["t"].as_str().unwrap_or("");
         match t {
             "hello" => self.emit(json!({"t":"hello","bridge":"syncworthy_bridge","version":0,
-                "capabilities":["cursors","chat","files","binary"]})),
+                "capabilities":["cursors","chat","files","binary","upload"]})),
             "open" => self.open(&m),
             "attach" => {
                 if let Some(p) = m["path"].as_str() {
@@ -1773,9 +2357,54 @@ impl Bridge {
                     self.on_frame(path, &frame);
                 } else {
                     let text = f.borrow().string();
-                    let _ = write_atomic(&self.root.join(path), text.as_bytes());
-                    self.emit(json!({"t":"file_event","op":"change","path":path}));
+                    let rw = self.remote_write(path, text.as_bytes(), false);
+                    self.event_with("change", path, rw);
                 }
+            }
+            "x-test-remote-file" => {
+                let Some(path) = m["path"].as_str().and_then(safe_path) else {
+                    return;
+                };
+                if m["op"].as_str() == Some("delete") {
+                    self.fakes.remove(&path);
+                    self.fake_bin.remove(&path);
+                    if self.files.contains_key(&path) {
+                        self.server_deleted(&path);
+                    }
+                    return;
+                }
+                let bytes = match (m["text"].as_str(), m["b64"].as_str()) {
+                    (Some(t), None) => t.as_bytes().to_vec(),
+                    (None, Some(b)) => match b64_decode(b) {
+                        Ok(b) => b,
+                        Err(e) => return self.error("bad_op", &e, Some(&path), false),
+                    },
+                    _ => return self.error("bad_op", "text or b64", Some(&path), false),
+                };
+                let attached = self.rooms.get(&path).map(|r| r.attached).unwrap_or(false);
+                if attached {
+                    // the room's text changes as if by the service
+                    let f = self.fake_for(&path);
+                    let old: Vec<char> = self.rooms[&path].old.clone();
+                    let new: Vec<char> = String::from_utf8_lossy(&bytes).chars().collect();
+                    let op = ot::diff(&old, &new);
+                    let u = {
+                        let fk = f.borrow();
+                        let before = fk.doc.transact().state_vector();
+                        apply_to_text(&fk.doc, &fk.text, &old, &op, "fake");
+                        fk.doc.transact().encode_diff_v1(&before)
+                    };
+                    let frame = Message::Sync(SyncMessage::Update(u)).encode_v1();
+                    self.on_frame(&path, &frame);
+                    return;
+                }
+                self.fake_set(&path, &bytes);
+                let first = !self.files.contains_key(&path);
+                if first {
+                    self.files.insert(path.clone(), FileInfo::new(true));
+                }
+                let rw = self.remote_write(&path, &bytes, false);
+                self.event_with(if first { "create" } else { "change" }, &path, rw);
             }
             _ => {}
         }

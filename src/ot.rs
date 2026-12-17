@@ -223,23 +223,92 @@ pub fn to_json(op: &[C]) -> Value {
     )
 }
 
-/// Single-replacement op turning `old` into `new` (common prefix/suffix).
-pub fn diff(old: &[char], new: &[char]) -> Op {
+/// An operation turning `a` into `b`: a line-level LCS diff (for inputs up to
+/// a few million line pairs; larger ones become one hunk), each hunk trimmed
+/// to its differing characters. Concurrent remote edits between the hunks are
+/// therefore preserved when the result is transformed against them.
+pub fn diff(a: &[char], b: &[char]) -> Op {
+    fn lines(t: &[char]) -> Vec<(usize, usize)> {
+        let (mut v, mut s) = (vec![], 0);
+        for (i, c) in t.iter().enumerate() {
+            if *c == '\n' {
+                v.push((s, i + 1));
+                s = i + 1;
+            }
+        }
+        if s < t.len() {
+            v.push((s, t.len()));
+        }
+        v
+    }
+    let (la, lb) = (lines(a), lines(b));
+    let eq = |i: usize, j: usize| a[la[i].0..la[i].1] == b[lb[j].0..lb[j].1];
     let mut p = 0;
-    while p < old.len() && p < new.len() && old[p] == new[p] {
+    while p < la.len() && p < lb.len() && eq(p, p) {
         p += 1;
     }
     let mut s = 0;
-    while s < old.len() - p && s < new.len() - p && old[old.len() - 1 - s] == new[new.len() - 1 - s]
-    {
+    while s < la.len() - p && s < lb.len() - p && eq(la.len() - 1 - s, lb.len() - 1 - s) {
         s += 1;
     }
-    let mut b = Builder::default();
-    b.retain(p);
-    b.delete(old.len() - p - s);
-    b.insert(&new[p..new.len() - s].iter().collect::<String>());
-    b.retain(s);
-    b.ops
+    let (n, m) = (la.len() - p - s, lb.len() - p - s);
+    // hunks in line indices: (a0, a1, b0, b1)
+    let mut hunks: Vec<(usize, usize, usize, usize)> = vec![];
+    if n > 0 && m > 0 && n * m <= 4_000_000 {
+        let w = m + 1;
+        let mut dp = vec![0u32; (n + 1) * w];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * w + j] = if eq(p + i, p + j) {
+                    dp[(i + 1) * w + j + 1] + 1
+                } else {
+                    dp[(i + 1) * w + j].max(dp[i * w + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j, mut hi, mut hj) = (0, 0, 0, 0);
+        while i < n && j < m {
+            if eq(p + i, p + j) {
+                if i > hi || j > hj {
+                    hunks.push((p + hi, p + i, p + hj, p + j));
+                }
+                i += 1;
+                j += 1;
+                hi = i;
+                hj = j;
+            } else if dp[(i + 1) * w + j] >= dp[i * w + j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        if hi < n || hj < m {
+            hunks.push((p + hi, p + n, p + hj, p + m));
+        }
+    } else if n > 0 || m > 0 {
+        hunks.push((p, p + n, p, p + m));
+    }
+    let off = |l: &[(usize, usize)], k: usize, len: usize| if k < l.len() { l[k].0 } else { len };
+    let mut bld = Builder::default();
+    let mut pos = 0;
+    for (a0, a1, b0, b1) in hunks {
+        let (mut as_, mut ae) = (off(&la, a0, a.len()), off(&la, a1, a.len()));
+        let (mut bs, mut be) = (off(&lb, b0, b.len()), off(&lb, b1, b.len()));
+        while as_ < ae && bs < be && a[as_] == b[bs] {
+            as_ += 1;
+            bs += 1;
+        }
+        while as_ < ae && bs < be && a[ae - 1] == b[be - 1] {
+            ae -= 1;
+            be -= 1;
+        }
+        bld.retain(as_ - pos);
+        bld.delete(ae - as_);
+        bld.insert(&b[bs..be].iter().collect::<String>());
+        pos = ae;
+    }
+    bld.retain(a.len() - pos);
+    bld.ops
 }
 
 #[cfg(test)]
@@ -274,6 +343,38 @@ mod tests {
         b.delete(2);
         b.insert("x");
         assert_eq!(b.ops, vec![C::Ins("x".into()), C::Del(2)]);
+    }
+
+    #[test]
+    fn diff_keeps_far_apart_edits_apart() {
+        // two distant edits are two hunks, so a concurrent edit between them survives a transform
+        let (o, n) = (cs("a\nb\nc\nd\ne\n"), cs("A\nb\nc\nd\nE\n"));
+        let op = diff(&o, &n);
+        assert_eq!(apply(&o, &op).unwrap(), n);
+        assert!(op.iter().any(|c| matches!(c, C::Ret(k) if *k >= 6)), "{op:?}");
+        let mid = diff(&o, &cs("a\nb\nX\nd\ne\n"));
+        let (_, mid2) = transform(&op, &mid).unwrap();
+        assert_eq!(
+            apply(&n, &mid2).unwrap(),
+            cs("A\nb\nX\nd\nE\n")
+        );
+    }
+
+    #[test]
+    fn diff_roundtrip_random() {
+        let alphabet = ['a', 'b', '\n', 'é', '😀'];
+        let mut x: u64 = 12345;
+        let mut r = move |n: usize| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((x >> 33) as usize) % n
+        };
+        for _ in 0..500 {
+            let mk = |r: &mut dyn FnMut(usize) -> usize| -> Vec<char> {
+                (0..r(40)).map(|_| alphabet[r(alphabet.len())]).collect()
+            };
+            let (a, b) = (mk(&mut r), mk(&mut r));
+            assert_eq!(apply(&a, &diff(&a, &b)).unwrap(), b, "{a:?} -> {b:?}");
+        }
     }
 
     #[test]

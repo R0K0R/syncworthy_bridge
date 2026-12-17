@@ -45,7 +45,37 @@ pub enum OpKind {
     Delete { path: String },
 }
 
+/// A file operation that first checks the service's current content against
+/// the sha1 Emacs believes (`base`).
+#[derive(Clone, Debug)]
+pub enum JobKind {
+    /// Upload (create or replace) `bytes` at `path`.
+    Upload { path: String, bytes: Vec<u8> },
+    Delete { path: String },
+    /// Fetch the service's current content of `path`.
+    Restore { path: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub kind: JobKind,
+    pub base: Option<String>,
+    /// Does the path exist already (a change, not a create)?
+    pub existing: bool,
+}
+
+pub enum JobOut {
+    Done,
+    /// The service's version differs from `base`; its bytes (if it has the file).
+    Conflict(Option<Vec<u8>>),
+    /// A delete of a file the service no longer has.
+    AlreadyGone,
+    /// The content a `Restore` fetched.
+    Content(Vec<u8>),
+}
+
 pub enum Rest {
+    Job(Job, Result<JobOut, String>),
     Tree(Instant, Result<Tree, Err>),
     Fetched(String, Result<Fetch, Err>),
     Op(OpKind, Result<(), String>),
@@ -187,6 +217,82 @@ impl Api {
         Ok(v["auth"]["role"].as_str().map(String::from))
     }
 
+    /// POST /api/upload: multipart `files` (basename = file name) and `directory`.
+    pub async fn upload(&self, path: &str, bytes: Vec<u8>) -> Result<(), String> {
+        let (dir, name) = match path.rsplit_once('/') {
+            Some((d, n)) => (d, n),
+            None => ("", path),
+        };
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(name.to_string())
+            .mime_str("application/octet-stream")
+            .map_err(|e| e.to_string())?;
+        let form = reqwest::multipart::Form::new()
+            .part("files", part)
+            .text("directory", dir.to_string());
+        let r = self
+            .req(reqwest::Method::POST, "/api/upload")
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let s = r.status();
+        if s == reqwest::StatusCode::NOT_FOUND || s == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+            return Err("this server has no /api/upload".into());
+        }
+        if !s.is_success() {
+            return Err(format!("server answered {s}"));
+        }
+        let v: Value = r.json().await.map_err(|e| e.to_string())?;
+        if v["success"].as_bool().unwrap_or(false) {
+            Ok(())
+        } else {
+            let e = v["error"].as_str().map(String::from).or_else(|| {
+                v["errors"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.as_str())
+                    .map(String::from)
+            });
+            Err(e.unwrap_or_else(|| "the server refused the upload".into()))
+        }
+    }
+
+    /// The base check, then the operation.
+    pub async fn job(&self, j: &Job) -> Result<JobOut, String> {
+        let path = match &j.kind {
+            JobKind::Upload { path, .. } | JobKind::Delete { path } | JobKind::Restore { path } => {
+                path
+            }
+        };
+        if let (Some(base), true) = (&j.base, j.existing) {
+            match self.fetch(path, None).await.map_err(|e| e.to_string())? {
+                Fetch::Body { bytes, .. } => {
+                    if crate::sha1::hex(&bytes) != *base {
+                        return Ok(JobOut::Conflict(Some(bytes)));
+                    }
+                }
+                Fetch::Gone => {
+                    if matches!(j.kind, JobKind::Delete { .. }) {
+                        return Ok(JobOut::AlreadyGone);
+                    }
+                }
+                Fetch::NotModified => {}
+            }
+        }
+        match &j.kind {
+            JobKind::Upload { path, bytes } => self.upload(path, bytes.clone()).await,
+            JobKind::Delete { path } => self.post("/api/delete", json!({"path": path})).await,
+            JobKind::Restore { path } => {
+                return match self.fetch(path, None).await.map_err(|e| e.to_string())? {
+                    Fetch::Body { bytes, .. } => Ok(JobOut::Content(bytes)),
+                    _ => Err("no such file on the service".into()),
+                };
+            }
+        }
+        .map(|_| JobOut::Done)
+    }
+
     async fn post(&self, path: &str, body: Value) -> Result<(), String> {
         let r = self
             .req(reqwest::Method::POST, path)
@@ -238,6 +344,14 @@ pub fn spawn_fetch(api: &Api, ev: &UnboundedSender<Ev>, path: String, etag: Opti
     tokio::spawn(async move {
         let r = api.fetch(&path, etag.as_deref()).await;
         let _ = ev.send(Ev::Rest(Rest::Fetched(path, r)));
+    });
+}
+
+pub fn spawn_job(api: &Api, ev: &UnboundedSender<Ev>, job: Job) {
+    let (api, ev) = (api.clone(), ev.clone());
+    tokio::spawn(async move {
+        let r = api.job(&job).await;
+        let _ = ev.send(Ev::Rest(Rest::Job(job, r)));
     });
 }
 

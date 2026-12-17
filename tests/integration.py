@@ -489,8 +489,11 @@ async def main():
         assert not [m for m in em.log if m["t"] == "file_event" and m["path"] in ("new/x.txt", "new/y.txt") and
                     (m["op"], m["path"]) not in (("create", "new/x.txt"), ("rename", "new/x.txt"), ("delete", "new/y.txt"))], \
             [m for m in em.log if m["t"] == "file_event"]
-        em.send({"t": "file", "op": "create", "path": "a.txt", "text": "clobber"})
-        await em.wait(lambda m: m["t"] == "error" and m["code"] == "exists", "create over an existing file refused")
+        # create of an existing path is a change (PROTOCOL 6.1), here with identical content
+        cur = rd(os.path.join(mirror, "notes/b.txt"))
+        em.send({"t": "file", "op": "create", "path": "notes/b.txt", "text": cur})
+        m = await em.wait(lambda m: m["t"] == "file_event" and m["op"] == "change" and m["path"] == "notes/b.txt", "create over an existing file is a change")
+        assert m.get("sha1"), m
         ok("Emacs file create/rename/delete -> server REST, mirror, no echo from polling")
 
         # ---- server-side tree changes (REST API, as the web editor does) -> file_event
