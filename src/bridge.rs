@@ -1008,6 +1008,7 @@ impl Bridge {
                 let base_before = f.base.clone();
                 self.init_pending.remove(path);
                 let sha = sha1::hex(&bytes);
+                let missing = std::fs::symlink_metadata(self.root.join(path)).is_err();
                 let rw = self.remote_write(path, &bytes, false);
                 let Some(f) = self.files.get_mut(path) else {
                     return;
@@ -1017,7 +1018,7 @@ impl Bridge {
                         if base_before.as_deref() != Some(&sha) {
                             f.last_change = now;
                             if ready {
-                                self.event_with(if first { "create" } else { "change" }, path, rw);
+                                self.event_with(if first || missing { "create" } else { "change" }, path, rw);
                             }
                         }
                     }
